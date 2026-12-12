@@ -134,7 +134,74 @@ const handleGet = async (req, traceId) => {
   return Response.json({ data, traceId })
 }
 
+// 같은 connection_type + 같은 fact_ids 집합의 Connection이 이미 있으면 중복 생성하지 않는다.
+const connectionExists = async (supabase, connectionType, factIds) => {
+  const wanted = [...factIds].sort().join(',')
+  const { data: existing } = await supabase
+    .schema(SCHEMA)
+    .from('connections')
+    .select('id, fact_ids')
+    .eq('connection_type', connectionType)
+    .contains('fact_ids', factIds)
+    .limit(20)
+  return (existing || []).some(
+    (c) => [...(c.fact_ids || [])].sort().join(',') === wanted
+  )
+}
+
+const createConnection = async (supabase, { connection_type, fact_ids, owner_key, house_id }) => {
+  if (await connectionExists(supabase, connection_type, fact_ids)) {
+    console.log(`[corehub/connection] duplicate skipped type=${connection_type}`)
+    return null
+  }
+  const { data: connection, error } = await supabase
+    .schema(SCHEMA)
+    .from('connections')
+    .insert({ connection_type, fact_ids, owner_key, house_id: house_id || null })
+    .select()
+    .single()
+  if (error) {
+    console.error('[corehub/connection] insert failed', error.message)
+    return null
+  }
+  return connection
+}
+
+// 댓글 Fact의 relations.parent_id를 실제 연결 조건으로 사용한다.
+// 부모 Fact를 payload.message_id로 찾고, 없으면 만들지 않고 로그만 남긴다.
+const detectCommentReply = async (supabase, newFact) => {
+  if (newFact.fact_type !== 'space.comment.created') return
+  const parentId = newFact.payload?.relations?.parent_id
+  if (!parentId) {
+    console.log('[corehub/connection] comment fact without parent_id, skipped')
+    return
+  }
+  const { data: parentFact } = await supabase
+    .schema(SCHEMA)
+    .from('facts')
+    .select('id, owner_key, house_id')
+    .contains('payload', { message_id: parentId })
+    .order('occurred_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+  if (!parentFact) {
+    console.log(`[corehub/connection] parent fact not found parent_id=${parentId}`)
+    return
+  }
+  const connection = await createConnection(supabase, {
+    connection_type: 'message.comment.reply',
+    fact_ids: [parentFact.id, newFact.id],
+    owner_key: newFact.owner_key,
+    house_id: newFact.house_id || parentFact.house_id || null,
+  })
+  if (connection) {
+    console.log('[corehub/connection] type=message.comment.reply')
+  }
+}
+
 const detectConnections = async (supabase, newFact) => {
+  await detectCommentReply(supabase, newFact)
+
   const { data: recentFacts } = await supabase
     .schema(SCHEMA)
     .from('facts')
@@ -180,17 +247,12 @@ const detectConnections = async (supabase, newFact) => {
         factTypes.includes(f.fact_type)
     )
 
-    const { data: connection } = await supabase
-      .schema(SCHEMA)
-      .from('connections')
-      .insert({
-        connection_type: rule.connection_type,
-        fact_ids: related.slice(0, 5).map((f) => f.id),
-        owner_key: newFact.owner_key,
-        house_id: newFact.house_id || null,
-      })
-      .select()
-      .single()
+    const connection = await createConnection(supabase, {
+      connection_type: rule.connection_type,
+      fact_ids: related.slice(0, 5).map((f) => f.id),
+      owner_key: newFact.owner_key,
+      house_id: newFact.house_id || null,
+    })
 
     if (connection) {
       console.log(`[corehub/connection] type=${rule.connection_type}`)
