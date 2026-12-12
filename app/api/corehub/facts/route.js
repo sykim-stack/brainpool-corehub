@@ -7,8 +7,23 @@ export const dynamic = 'force-dynamic'
 
 const SCHEMA = 'corehub'
 
+const isAuthorized = async (req) => {
+  const expected = (process.env.COREHUB_FACTS_SECRET || '').trim()
+  if (!expected) return true
+  const provided = (req.headers.get('x-corehub-secret') || '').trim()
+  if (!provided) return false
+  const { timingSafeEqual } = await import('node:crypto')
+  const a = Buffer.from(provided)
+  const b = Buffer.from(expected)
+  if (a.length !== b.length) return false
+  return timingSafeEqual(a, b)
+}
+
 const handler = async (req) => {
   const traceId = crypto.randomUUID()
+  if (!(await isAuthorized(req))) {
+    return Response.json({ _error: 'unauthorized', traceId }, { status: 401 })
+  }
   if (req.method === 'POST') return handlePost(req, traceId)
   if (req.method === 'GET') return handleGet(req, traceId)
   return Response.json({ _error: 'method_not_allowed', traceId }, { status: 500 })
