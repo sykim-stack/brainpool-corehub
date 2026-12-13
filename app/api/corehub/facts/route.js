@@ -101,9 +101,19 @@ const handlePost = async (req, traceId) => {
 
   console.log(`[corehub/facts] saved source=${source} type=${fact_type} owner=${owner_key}`)
 
-  detectConnections(supabase, fact).catch((e) =>
+  try {
+    await detectConnections(supabase, fact)
+    const { error: processedError } = await supabase
+      .schema(SCHEMA)
+      .from('facts')
+      .update({ processed: true })
+      .eq('id', fact.id)
+    if (processedError) {
+      console.error('[corehub/facts] processed update failed:', processedError.message)
+    }
+  } catch (e) {
     console.error('[corehub/facts] connection detect failed:', e)
-  )
+  }
 
   return Response.json({ data: { fact_id: fact.id, idempotent: false }, traceId })
 }
