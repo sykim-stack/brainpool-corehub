@@ -8,7 +8,7 @@ CREATE SCHEMA IF NOT EXISTS corehub;
 CREATE TABLE IF NOT EXISTS corehub.auth_handoffs (
   ticket_hash   TEXT PRIMARY KEY,
   auth_user_id  TEXT NOT NULL,
-  audience      TEXT NOT NULL CHECK (audience IN ('corenull', 'corering')),
+  audience      TEXT NOT NULL CHECK (audience IN ('corenull', 'corering', 'hajunai')),
   expires_at    TIMESTAMPTZ NOT NULL,
   used_at       TIMESTAMPTZ,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
