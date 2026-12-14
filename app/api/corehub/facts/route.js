@@ -299,11 +299,11 @@ const generateMeaning = async (supabase, connection, facts) => {
     console.log(
       `[corehub/meaning] generated type=${meaning.meaning_type} confidence=${meaning.confidence}`
     )
-    await generateOpportunity(supabase, meaningData)
+    await generateOpportunity(supabase, meaningData, facts)
   }
 }
 
-const generateOpportunity = async (supabase, meaning) => {
+const generateOpportunity = async (supabase, meaning, facts = []) => {
   const opportunityMap = {
     'seed.at.risk': {
       opportunity_type: 'nudge.seed.owner',
@@ -331,6 +331,18 @@ const generateOpportunity = async (supabase, meaning) => {
   const opportunity = opportunityMap[meaning.meaning_type]
   if (!opportunity) return
 
+  // 근거 연결: 힌트/원본 복귀가 동작하도록 위치와 근거 Fact를 함께 싣는다.
+  const roomId = facts.map((f) => f.payload?.room_id).find(Boolean) || null
+  const bloomDate =
+    facts.map((f) => f.payload?.bloom_date || f.payload?.meta?.bloom_date).find(Boolean) || null
+  const payload = {
+    ...opportunity.payload,
+    ...(meaning.house_id ? { house_id: meaning.house_id } : {}),
+    ...(roomId ? { room_id: roomId } : {}),
+    ...(bloomDate ? { bloom_date: bloomDate } : {}),
+    fact_ids: meaning.source_fact_ids || facts.map((f) => f.id),
+  }
+
   await supabase
     .schema(SCHEMA)
     .from('opportunities')
@@ -340,7 +352,7 @@ const generateOpportunity = async (supabase, meaning) => {
       target_owner_key: meaning.owner_key,
       priority: opportunity.priority,
       action_type: opportunity.action_type,
-      payload: opportunity.payload,
+      payload,
       expires_at: new Date(
         Date.now() + opportunity.expires_hours * 60 * 60 * 1000
       ).toISOString(),
