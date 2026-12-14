@@ -14,7 +14,7 @@ const SCHEMA = 'corehub'
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, PATCH, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-corehub-secret',
 }
 
 const OWNER_FIELD_KEYS = [
@@ -36,6 +36,43 @@ function json(body, status, traceId) {
 
 function hasOwnerFieldClaims(url, body) {
   for (const k of OWNER_FIELD_KEYS) {
+    if (url.searchParams.has(k)) return true
+    if (body && Object.prototype.hasOwnProperty.call(body, k)) return true
+  }
+  return false
+}
+
+
+// 서버-서버 경로: 로그인 없는 owner_key 기반 조회/소비.
+// x-corehub-secret이 공유 비밀과 일치할 때만 owner_key 스코프를 허용한다.
+// 비밀 미설정 시 이 경로는 비활성(fail-closed). 비밀만으로는 부족하고
+// owner_key도 함께 와야 하며, owner_key만으로는 절대 열리지 않는다.
+// COREHUB_SERVER_SECRET은 소비자별 분리용 보조 비밀(예: HajunAI)이다.
+async function serverSecretState(req) {
+  const provided = (req.headers.get('x-corehub-secret') || '').trim()
+  if (!provided) return 'absent'
+  const expectedList = [process.env.COREHUB_FACTS_SECRET, process.env.COREHUB_SERVER_SECRET]
+    .map((v) => (v || '').trim())
+    .filter(Boolean)
+  if (!expectedList.length) return 'invalid'
+  const { timingSafeEqual } = await import('node:crypto')
+  const a = Buffer.from(provided)
+  for (const expected of expectedList) {
+    const b = Buffer.from(expected)
+    if (a.length === b.length && timingSafeEqual(a, b)) return 'valid'
+  }
+  return 'invalid'
+}
+
+function ownerKeyClaim(url, body) {
+  const fromQuery = url.searchParams.get('owner_key')
+  const fromBody = body && typeof body.owner_key === 'string' ? body.owner_key : ''
+  return (fromQuery || fromBody || '').trim()
+}
+
+function hasOtherOwnerFieldClaims(url, body) {
+  for (const k of OWNER_FIELD_KEYS) {
+    if (k === 'owner_key') continue
     if (url.searchParams.has(k)) return true
     if (body && Object.prototype.hasOwnProperty.call(body, k)) return true
   }
@@ -92,7 +129,17 @@ async function handler(req) {
     }
   }
 
-  if (hasOwnerFieldClaims(url, body)) {
+  const secretState = await serverSecretState(req)
+  if (secretState === 'invalid') {
+    return json({ error: 'unauthorized' }, 401, traceId)
+  }
+  const serverSecretAuth = secretState === 'valid'
+
+  if (serverSecretAuth) {
+    if (hasOtherOwnerFieldClaims(url, body)) {
+      return json({ error: 'owner_fields_not_accepted' }, 400, traceId)
+    }
+  } else if (hasOwnerFieldClaims(url, body)) {
     return json({ error: 'owner_fields_not_accepted' }, 400, traceId)
   }
 
@@ -107,24 +154,35 @@ async function handler(req) {
     return json({ error: 'supabase_init_failed' }, 500, traceId)
   }
 
-  const credential = tokenFromRequest(req)
-  const principal = await resolveAuthSubjectFromBearer(supabase, credential.token)
-  if (!principal.ok) {
-    const status =
-      principal.error === 'auth_required' || principal.error === 'invalid_bearer' ? 401 : 503
-    return json({ error: principal.error }, status, traceId)
-  }
-
-  const resolved = await resolveOwnerKeysFromBearer(supabase, { id: principal.authUserId })
-  if (!resolved.ok) {
-    if (resolved.error === 'invalid_user') {
-      return json({ error: 'auth_required' }, 401, traceId)
+  let ownerKeys
+  let meta
+  if (serverSecretAuth) {
+    const ownerKey = ownerKeyClaim(url, body)
+    if (!ownerKey) {
+      return json({ error: 'owner_key_required' }, 400, traceId)
     }
-    return json({ error: 'principal_mapping_unavailable' }, 503, traceId)
-  }
+    ownerKeys = [ownerKey]
+    meta = { owner_linked: true, auth: 'server_secret' }
+  } else {
+    const credential = tokenFromRequest(req)
+    const principal = await resolveAuthSubjectFromBearer(supabase, credential.token)
+    if (!principal.ok) {
+      const status =
+        principal.error === 'auth_required' || principal.error === 'invalid_bearer' ? 401 : 503
+      return json({ error: principal.error }, status, traceId)
+    }
 
-  const { ownerKeys, owner_linked } = resolved
-  const meta = { owner_linked, auth: credential.auth }
+    const resolved = await resolveOwnerKeysFromBearer(supabase, { id: principal.authUserId })
+    if (!resolved.ok) {
+      if (resolved.error === 'invalid_user') {
+        return json({ error: 'auth_required' }, 401, traceId)
+      }
+      return json({ error: 'principal_mapping_unavailable' }, 503, traceId)
+    }
+
+    ownerKeys = resolved.ownerKeys
+    meta = { owner_linked: resolved.owner_linked, auth: credential.auth }
+  }
 
   if (req.method === 'GET') {
     return handleGet(supabase, url, ownerKeys, meta, traceId)
