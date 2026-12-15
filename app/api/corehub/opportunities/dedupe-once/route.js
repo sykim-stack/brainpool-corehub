@@ -50,7 +50,13 @@ export async function POST(req) {
       .select('id')
     if (!updateError && updated && updated.length) consumed += updated.length
   }
+  const { count: unconsumedTotal } = await supabase
+    .schema('corehub')
+    .from('opportunities')
+    .select('id', { count: 'exact', head: true })
+    .eq('is_consumed', false)
   return Response.json({
+    unconsumed_total: unconsumedTotal,
     scanned: (data || []).length,
     duplicate_groups: dupGroups,
     consumed,
