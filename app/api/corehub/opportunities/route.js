@@ -220,11 +220,20 @@ async function handleGet(supabase, url, ownerKeys, meta, traceId) {
     .in('target_owner_key', ownerKeys)
     .eq('is_consumed', false)
     .or(`expires_at.is.null,expires_at.gt.${now}`)
-    .order('priority', { ascending: false })
     .order('created_at', { ascending: false })
+    .limit(50)
 
   if (error) return json({ error: error.message || 'query_failed' }, 500, traceId)
-  return json({ data: data || [], meta }, 200, traceId)
+  // priority는 텍스트라 DB 정렬하면 medium > low > high 순이 된다.
+  // 의미 순서(high → medium → low)로 여기서 다시 정렬한다.
+  const rank = { high: 0, medium: 1, low: 2 }
+  const sorted = [...(data || [])].sort((a, b) => {
+    const ra = rank[a.priority] ?? 3
+    const rb = rank[b.priority] ?? 3
+    if (ra !== rb) return ra - rb
+    return new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+  })
+  return json({ data: sorted, meta }, 200, traceId)
 }
 
 async function handlePatch(supabase, url, body, ownerKeys, meta, traceId) {
