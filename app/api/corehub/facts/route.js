@@ -224,22 +224,39 @@ const detectConnections = async (supabase, newFact) => {
 
   const factTypes = recentFacts.map((f) => f.fact_type)
 
+  // 씨앗 방치 판정: 씨앗을 심은 뒤 일정 기간(3일)이 지나도 열매가 없을 때만.
+  // 심은 직후에는 기다리는 중이므로 nudge 카드를 만들지 않는다.
+  const SEED_NUDGE_AFTER_MS = 3 * 24 * 60 * 60 * 1000
+  const seedFacts = recentFacts.filter((f) => f.fact_type === 'space.seed.created')
+  const oldestSeedAt = seedFacts.length
+    ? Math.min(...seedFacts.map((f) => new Date(f.occurred_at).getTime()).filter(Number.isFinite))
+    : null
+  const seedLeftWaiting =
+    oldestSeedAt !== null &&
+    Number.isFinite(oldestSeedAt) &&
+    Date.now() - oldestSeedAt >= SEED_NUDGE_AFTER_MS &&
+    !recentFacts.some(
+      (f) =>
+        (f.fact_type === 'space.fruit.created' || f.fact_type === 'space.fruit.harvested') &&
+        new Date(f.occurred_at).getTime() >= oldestSeedAt
+    )
+
   const rules = [
     {
       connection_type: 'seed.abandonment.risk',
-      match: () =>
-        factTypes.includes('space.seed.created') &&
-        !factTypes.includes('space.fruit.created') &&
-        !factTypes.includes('space.fruit.harvested'),
+      opportunity_type: 'nudge.seed.owner',
+      match: () => seedLeftWaiting,
     },
     {
       connection_type: 'cross.language.relationship',
+      opportunity_type: 'suggest.translation.help',
       match: () =>
         factTypes.includes('relation.chat.sent') &&
         (factTypes.includes('space.message.created') || factTypes.includes('space.fruit.created')),
     },
     {
       connection_type: 'seed.to.fruit.achieved',
+      opportunity_type: 'celebrate.achievement',
       match: () =>
         factTypes.includes('space.seed.created') && factTypes.includes('space.fruit.created'),
     },
@@ -247,6 +264,20 @@ const detectConnections = async (supabase, newFact) => {
 
   for (const rule of rules) {
     if (!rule.match()) continue
+
+    // 중복 방지: 같은 타입의 미소비(아직 안 닫은) 발견 카드가 이미 있으면
+    // 새 Fact가 쌓여도 같은 카드를 다시 만들지 않는다.
+    // (기존에는 fact_ids 집합이 달라지면 매번 재생성됐다.)
+    if (
+      await hasUnconsumedOpportunity(supabase, {
+        opportunity_type: rule.opportunity_type,
+        owner_key: newFact.owner_key,
+        house_id: newFact.house_id || null,
+      })
+    ) {
+      console.log(`[corehub/opportunity] duplicate suppressed type=${rule.opportunity_type}`)
+      continue
+    }
 
     const related = recentFacts.filter(
       (f) =>
@@ -303,6 +334,35 @@ const generateMeaning = async (supabase, connection, facts) => {
   }
 }
 
+// 같은 타입 + 같은 대상(owner, 집이 있으면 집까지)의 미소비·미만료 카드 존재 여부.
+// payload.house_id가 없는 기존 카드는 대상 불명으로 보고 같은 타입이면 억제한다.
+const hasUnconsumedOpportunity = async (
+  supabase,
+  { opportunity_type, owner_key, house_id, room_id }
+) => {
+  if (!opportunity_type || !owner_key) return false
+  const now = new Date().toISOString()
+  const { data, error } = await supabase
+    .schema(SCHEMA)
+    .from('opportunities')
+    .select('id, payload')
+    .eq('opportunity_type', opportunity_type)
+    .eq('target_owner_key', owner_key)
+    .eq('is_consumed', false)
+    .or(`expires_at.is.null,expires_at.gt.${now}`)
+    .limit(20)
+  if (error) {
+    console.error('[corehub/opportunity] duplicate check failed', error.message)
+    return false
+  }
+  return (data || []).some((o) => {
+    const p = o.payload || {}
+    if (room_id && p.room_id) return p.room_id === room_id
+    if (house_id && p.house_id) return p.house_id === house_id
+    return true
+  })
+}
+
 const generateOpportunity = async (supabase, meaning, facts = []) => {
   const opportunityMap = {
     'seed.at.risk': {
@@ -310,7 +370,7 @@ const generateOpportunity = async (supabase, meaning, facts = []) => {
       action_type: 'trigger.hajunai.nudge',
       priority: 'high',
       payload: { message: '씨앗이 기다리고 있어요' },
-      expires_hours: 24,
+      expires_hours: 72,
     },
     'new.relationship.forming': {
       opportunity_type: 'suggest.translation.help',
@@ -341,6 +401,20 @@ const generateOpportunity = async (supabase, meaning, facts = []) => {
     ...(roomId ? { room_id: roomId } : {}),
     ...(bloomDate ? { bloom_date: bloomDate } : {}),
     fact_ids: meaning.source_fact_ids || facts.map((f) => f.id),
+  }
+
+  if (
+    await hasUnconsumedOpportunity(supabase, {
+      opportunity_type: opportunity.opportunity_type,
+      owner_key: meaning.owner_key,
+      house_id: payload.house_id || null,
+      room_id: payload.room_id || null,
+    })
+  ) {
+    console.log(
+      `[corehub/opportunity] duplicate suppressed type=${opportunity.opportunity_type}`
+    )
+    return
   }
 
   await supabase
