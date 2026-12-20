@@ -7,21 +7,26 @@ export const dynamic = 'force-dynamic'
 
 const SCHEMA = 'corehub'
 
-const isAuthorized = async (req) => {
+// fail-closed: 비밀키 env가 없으면 열지 않는다 (설정 누락 시 전체 공개 방지)
+const checkAuth = async (req) => {
   const expected = (process.env.COREHUB_FACTS_SECRET || '').trim()
-  if (!expected) return true
+  if (!expected) return { ok: false, misconfigured: true }
   const provided = (req.headers.get('x-corehub-secret') || '').trim()
-  if (!provided) return false
+  if (!provided) return { ok: false }
   const { timingSafeEqual } = await import('node:crypto')
   const a = Buffer.from(provided)
   const b = Buffer.from(expected)
-  if (a.length !== b.length) return false
-  return timingSafeEqual(a, b)
+  if (a.length !== b.length) return { ok: false }
+  return { ok: timingSafeEqual(a, b) }
 }
 
 const handler = async (req) => {
   const traceId = crypto.randomUUID()
-  if (!(await isAuthorized(req))) {
+  const auth = await checkAuth(req)
+  if (auth.misconfigured) {
+    return Response.json({ _error: 'server_misconfigured', traceId }, { status: 503 })
+  }
+  if (!auth.ok) {
     return Response.json({ _error: 'unauthorized', traceId }, { status: 401 })
   }
   if (req.method === 'POST') return handlePost(req, traceId)
