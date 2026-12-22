@@ -7,6 +7,7 @@ export const dynamic = 'force-dynamic'
 
 import { resolveAuthSubjectFromBearer } from '@/lib/corehub/authHandoff.mjs'
 import { resolveOwnerKeysFromBearer } from '@/lib/corehub/resolveOwnerKeysFromBearer.mjs'
+import { expandOwnerAliases } from '@/lib/corehub/ownerLink.mjs'
 import { errorPayload } from '@/lib/corehub/opportunities-contract.mjs'
 
 const SCHEMA = 'corehub'
@@ -183,6 +184,10 @@ async function handler(req) {
     ownerKeys = resolved.ownerKeys
     meta = { owner_linked: resolved.owner_linked, auth: credential.auth }
   }
+
+  // 로그인리스 링크 별칭 집합까지 읽기 범위를 넓힌다 (서버 비밀/Bearer 공통).
+  // 기존 owner 기록은 합치지 않으므로, 조회·소비 모두 별칭 전체를 대상으로 한다.
+  ownerKeys = await expandOwnerAliases(supabase, ownerKeys)
 
   if (req.method === 'GET') {
     return handleGet(supabase, url, ownerKeys, meta, traceId)
